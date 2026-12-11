@@ -4,8 +4,8 @@
 #   submitted     a newer version waiting in Google's review (absent when none)
 #   submittedAt   when that version was sent for review (UTC)
 # When store-upload.sh sends a version for review it writes "submitted"; that change starts this job.
-# The job asks the store 21, 31, 41 … minutes after submittedAt (StediSuite reads the file at 22, 32,
-# 42 …) and writes "version" as soon as the store shows it live. A run every 30 minutes catches anything
+# The job asks the store 22, 32, 42 … minutes after submittedAt (StediSuite reads the file at 23, 33,
+# 43 …) and writes "version" as soon as the store shows it live. A run every 30 minutes catches anything
 # missed. Commits made here with the job's own token start no further runs.
 # Secrets: CWS_KEY (the store service account's JSON key), CWS_PUBLISHER (publisher ID).
 name: StediSuite live check
@@ -102,7 +102,7 @@ jobs:
                   write(new, sha, msg)
               if not new.get('submitted'): print('Nothing waiting in review.'); break
               at = datetime.strptime(new['submittedAt'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
-              m = 21
+              m = 22
               while at + m * 60 <= time.time() + 5: m += 10
               due = at + m * 60
               if due - START > LIMIT: print('Handing over to the next run.'); break

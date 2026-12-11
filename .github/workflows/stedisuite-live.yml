@@ -1,0 +1,111 @@
+# Keeps stedisuite-latest.json up to date without anyone's computer (Paul, 2026-12-11).
+# StediSuite (the Chrome extension) reads that file to tell people "Update ready". Its fields:
+#   version       the newest StediSuite live in the Chrome Web Store
+#   submitted     a newer version waiting in Google's review (absent when none)
+#   submittedAt   when that version was sent for review (UTC)
+# When store-upload.sh sends a version for review it writes "submitted"; that change starts this job.
+# The job asks the store 21, 31, 41 … minutes after submittedAt (StediSuite reads the file at 22, 32,
+# 42 …) and writes "version" as soon as the store shows it live. A run every 30 minutes catches anything
+# missed. Commits made here with the job's own token start no further runs.
+# Secrets: CWS_KEY (the store service account's JSON key), CWS_PUBLISHER (publisher ID).
+name: StediSuite live check
+
+on:
+  push:
+    branches: [main]
+    paths: [stedisuite-latest.json]
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: stedisuite-live
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Watch the store until the submitted version is live
+        env:
+          CWS_KEY: ${{ secrets.CWS_KEY }}
+          CWS_PUBLISHER: ${{ secrets.CWS_PUBLISHER }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          [ -n "$CWS_KEY" ] || { echo "No CWS_KEY secret."; exit 0; }
+          pip install -q cryptography
+          python3 - <<'PY'
+          import base64, json, os, subprocess, sys, time, urllib.parse, urllib.request
+          from datetime import datetime, timezone
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import padding
+
+          ITEM = 'bpggoldcgapchjopddgilgiekjcpjgfp'
+          key = json.loads(os.environ['CWS_KEY']); pub = os.environ['CWS_PUBLISHER'].strip()
+          FILE = f"repos/{os.environ['REPO']}/contents/stedisuite-latest.json"
+          START = time.time(); LIMIT = 330 * 60   # leave the rest to the next run
+
+          def token():
+              b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b'=')
+              now = int(time.time())
+              head = b64(json.dumps({'alg': 'RS256', 'typ': 'JWT'}).encode())
+              body = b64(json.dumps({'iss': key['client_email'], 'scope': 'https://www.googleapis.com/auth/chromewebstore',
+                                     'aud': key['token_uri'], 'iat': now, 'exp': now + 3600}).encode())
+              pk = serialization.load_pem_private_key(key['private_key'].encode(), None)
+              jwt = head + b'.' + body + b'.' + b64(pk.sign(head + b'.' + body, padding.PKCS1v15(), hashes.SHA256()))
+              return json.load(urllib.request.urlopen(key['token_uri'], urllib.parse.urlencode(
+                  {'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer', 'assertion': jwt}).encode()))['access_token']
+
+          def store():
+              req = urllib.request.Request(f'https://chromewebstore.googleapis.com/v2/publishers/{pub}/items/{ITEM}:fetchStatus',
+                                           headers={'Authorization': f'Bearer {token()}'})
+              s = json.load(urllib.request.urlopen(req, timeout=120))
+              def ver(k):
+                  r = s.get(k) or {}
+                  v = [c.get('crxVersion') for c in r.get('distributionChannels', []) if c.get('crxVersion')]
+                  return r.get('state'), (v[0] if v else None)
+              return ver('publishedItemRevisionStatus'), ver('submittedItemRevisionStatus')
+
+          def newer(a, b):
+              x = [int(n) for n in str(a).split('.')]; y = [int(n) for n in str(b).split('.')]
+              return x > y
+
+          def read():
+              r = subprocess.run(['gh', 'api', FILE], capture_output=True, text=True, check=True)
+              cur = json.loads(r.stdout)
+              return json.loads(base64.b64decode(cur['content']).decode() or '{}'), cur['sha']
+
+          def write(data, sha, msg):
+              body = json.dumps(data) + '\n'
+              subprocess.run(['gh', 'api', '-X', 'PUT', FILE, '-f', f'message={msg}', '-f', 'sha=' + sha,
+                              '-f', 'content=' + base64.b64encode(body.encode()).decode()], check=True, capture_output=True)
+              print('Wrote:', body.strip())
+
+          def stamp(): return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+          while True:
+              (live_state, live), (sub_state, sub) = store()
+              print(f'{stamp()} store: live {live_state} {live}; submitted {sub_state} {sub}')
+              data, sha = read()
+              new = {'version': live if live_state == 'PUBLISHED' and live else data.get('version')}
+              if sub and sub_state in ('PENDING_REVIEW', 'STAGED') and newer(sub, new['version'] or '0'):
+                  new['submitted'] = sub
+                  new['submittedAt'] = data.get('submittedAt') if data.get('submitted') == sub and data.get('submittedAt') else stamp()
+              if new != data:
+                  msg = (f"StediSuite {new['version']} is live" if new['version'] != data.get('version')
+                         else f"StediSuite {new['submitted']} sent for review" if new.get('submitted') else 'StediSuite: no version in review')
+                  write(new, sha, msg)
+              if not new.get('submitted'): print('Nothing waiting in review.'); break
+              at = datetime.strptime(new['submittedAt'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+              m = 21
+              while at + m * 60 <= time.time() + 5: m += 10
+              due = at + m * 60
+              if due - START > LIMIT: print('Handing over to the next run.'); break
+              print(f'Next look at {m} minutes after submission, in {int(due - time.time())} s.')
+              time.sleep(max(0, due - time.time()))
+          PY
